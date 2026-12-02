@@ -70,8 +70,9 @@ use hyprforge_network::{
 use hyprforge_network::Status as NetStatus;
 use hyprforge_power::{
     BatteryBackend, BatteryInfo, BatteryState, DetachedBackend, InhibitBackend, InhibitorInfo,
-    PowerProfile, PowerProfilesBackend, PowerProfilesDaemonBackend, UPowerBackend, WhatSet,
+    PowerProfile, PowerProfilesBackend, PowerProfilesDaemonBackend, UPowerBackend,
 };
+use hyprforge_power::keep_awake::{self, Mode};
 use hyprforge_tray::menu::{radio_menu, Menu, MenuItem};
 use hyprforge_tray::prefs::{self, MenuServing, Prefs};
 use hyprforge_tray::{watcher_present, Category, TrayIcon, TrayItem};
@@ -631,8 +632,8 @@ async fn sample_keep_awake(state: &mut Reconnecting<DetachedBackend>) -> (TrayIt
             };
             let others = other_inhibitors(others);
             (
-                keep_awake_item(Some(held.is_some()), &others, false),
-                keep_awake_menu(Some(held.is_some()), &others, false),
+                keep_awake_item(Some(held.as_ref().map(Mode::of)), &others, false),
+                keep_awake_menu(Some(held.as_ref().map(Mode::of)), &others, false),
             )
         }
         Err(e) => {
@@ -1941,6 +1942,7 @@ fn bluetooth_menu(status: Option<&BtStatus>, unavailable: bool, devices: &[Devic
 /// lock a not-yet-restarted older daemon holds is not listed as somebody
 /// else's.
 const KEEP_AWAKE_WHO: &str = "hyprforge-trayd";
+#[cfg(test)]
 const KEEP_AWAKE_WHY: &str = "user requested via the tray";
 const KEEP_AWAKE_ITEM_ID: &str = "hyprforge-keep-awake";
 const NIGHT_LIGHT_ITEM_ID: &str = "hyprforge-night-light";
@@ -1971,12 +1973,13 @@ fn other_inhibitors(all: Vec<InhibitorInfo>) -> Vec<InhibitorInfo> {
 /// What the keep-awake icon should say, from plain data — no D-Bus, no
 /// I/O. `others` is expected already filtered by [`other_inhibitors`].
 ///
-/// `held` is whether keep awake is on — its holder is listed by logind,
-/// wherever it was turned on from. The item is `Status::Active` either
+/// `held` is outer `None` when it is not known, `Some(None)` when keep
+/// awake is off and `Some(Some(mode))` when it is on in `mode` — read from
+/// the holder logind lists, wherever it was turned on from. The item is `Status::Active` either
 /// way: a host hides a Passive icon, and an icon the host hides is a
 /// toggle nobody can reach (CLAUDE.md, "An icon that asks a host to hide
 /// it"); the icon *name* is what says on or off.
-fn keep_awake_item(held: Option<bool>, others: &[InhibitorInfo], unavailable: bool) -> TrayItem {
+fn keep_awake_item(held: Option<Option<Mode>>, others: &[InhibitorInfo], unavailable: bool) -> TrayItem {
     let id = KEEP_AWAKE_ITEM_ID.to_string();
     let title = "Keep awake".to_string();
 
@@ -1993,14 +1996,24 @@ fn keep_awake_item(held: Option<bool>, others: &[InhibitorInfo], unavailable: bo
     };
 
     let plural = if others.len() == 1 { "" } else { "s" };
-    if held {
+    if let Some(mode) = held {
         TrayItem {
             id,
             category: Category::SystemServices,
             status: TrayStatus::Active,
             title,
+            // One icon for both modes; the tooltip and menu carry the
+            // difference. A distinct one needs a `-symbolic` name added
+            // to the documented list and the live icon test.
             icon_name: "changes-prevent-symbolic".to_string(),
-            tooltip_title: "Keeping this machine awake".to_string(),
+            tooltip_title: match mode {
+                Mode::MachineAndScreen => "Keeping this machine awake and the screen on",
+                // `Mode` is non-exhaustive. The plain claim is true of
+                // every mode, and the menu ticks "Keep the screen on too"
+                // only for `MachineAndScreen`, so the tooltip agrees.
+                _ => "Keeping this machine awake",
+            }
+            .to_string(),
             tooltip_body: if others.is_empty() {
                 String::new()
             } else {
@@ -2053,30 +2066,44 @@ fn keep_awake_item(held: Option<bool>, others: &[InhibitorInfo], unavailable: bo
 /// What the keep-awake menu should contain, from plain data — no D-Bus,
 /// no I/O. Same expectation on `others` as [`keep_awake_item`].
 ///
-/// The checkmark is the only actionable row. Every other holder listed
-/// beneath it is disabled: this daemon only ever manages its own
+/// The two checkmarks — Keep awake, and "Keep the screen on too" while it
+/// is on — are the only actionable rows. Every other holder listed
+/// beneath them is disabled: this daemon only ever manages its own
 /// inhibit, never someone else's — `InhibitBackend::list_inhibitors`'s
 /// doc comment says as much — so the value of listing them is answering
 /// "why won't this machine sleep" from the tray, not offering to end
 /// them.
-fn keep_awake_menu(held: Option<bool>, others: &[InhibitorInfo], unavailable: bool) -> Menu {
+fn keep_awake_menu(held: Option<Option<Mode>>, others: &[InhibitorInfo], unavailable: bool) -> Menu {
     let settings_row = MenuItem::standard("Keep awake settings…", "keepawake:settings");
 
     let Some(held) = held.filter(|_| !unavailable) else {
         return radio_menu(vec![MenuItem::disabled("Keep awake unavailable")], Vec::new(), settings_row);
     };
 
+    let on = held.is_some();
     let toggle = MenuItem::checkmark(
         "Keep awake",
-        held,
-        if held { "keepawake:off" } else { "keepawake:on" },
+        on,
+        if on { "keepawake:off" } else { "keepawake:on" },
     );
+    let mut top = vec![toggle];
+    // Offered only while keep awake is on, and after the toggle so its id
+    // does not move. A row for a switch that does nothing while the other
+    // is off would be a control that lies.
+    if let Some(mode) = held {
+        let screen = mode == Mode::MachineAndScreen;
+        top.push(MenuItem::checkmark(
+            "Keep the screen on too",
+            screen,
+            if screen { "keepawake:screen:off" } else { "keepawake:screen:on" },
+        ));
+    }
 
     let mut content = Vec::new();
     if !others.is_empty() {
         // "Also" only while our own switch is on; with it off these are
         // the only ones.
-        let heading = if held { "Also keeping this machine awake:" } else { "Keeping this machine awake:" };
+        let heading = if on { "Also keeping this machine awake:" } else { "Keeping this machine awake:" };
         content.push(MenuItem::disabled(heading));
         for other in others.iter().take(MAX_OTHER_INHIBITORS_SHOWN) {
             content.push(MenuItem::disabled(format!("{} — {}", other.who, other.why)));
@@ -2089,7 +2116,7 @@ fn keep_awake_menu(held: Option<bool>, others: &[InhibitorInfo], unavailable: bo
         }
     }
 
-    radio_menu(vec![toggle], content, settings_row)
+    radio_menu(top, content, settings_row)
 }
 
 /// The warm presets offered as menu rows — the one thing a tray menu can
@@ -2653,6 +2680,9 @@ enum MenuAction {
     BtDisconnect(Address),
     /// `true` to take the inhibit, `false` to release it.
     KeepAwake(bool),
+    /// "Keep the screen on too": `true` adds the screen to keep awake,
+    /// `false` takes it off again. Does nothing while keep awake is off.
+    KeepScreenOn(bool),
     /// Turns night light off (`hyprctl hyprsunset identity`).
     NightLightOff,
     /// Sets a specific colour temperature, turning night light on if it
@@ -2689,6 +2719,8 @@ fn parse_menu_action(action: &str) -> Option<MenuAction> {
         "bt:radio:off" => Some(MenuAction::BtRadio(false)),
         "keepawake:on" => Some(MenuAction::KeepAwake(true)),
         "keepawake:off" => Some(MenuAction::KeepAwake(false)),
+        "keepawake:screen:on" => Some(MenuAction::KeepScreenOn(true)),
+        "keepawake:screen:off" => Some(MenuAction::KeepScreenOn(false)),
         // Keep-awake moved off the Desktop screen's `Idle` tab and onto
         // its own Power screen — see this module's doc comment — so this
         // opens `--screen power`, not the `idle` stand-in it used to.
@@ -2824,10 +2856,7 @@ async fn handle_menu_clicks(
         // up to a whole `POLL_INTERVAL`.
         // Display actions refresh on their own, through the revert
         // deadline — see `set_revert_deadline`.
-        let refresh_after = matches!(
-            parsed,
-            MenuAction::PowerProfile(_) | MenuAction::WiredConnect(_) | MenuAction::WiredDisconnect(_)
-        );
+        let refresh_after = refreshes_after(&parsed);
         match perform_menu_action(parsed, &mut state, &night_light_belief, &revert_deadline, &refresh)
             .await
         {
@@ -2838,6 +2867,19 @@ async fn handle_menu_clicks(
             Err(e) => tracing::warn!(error = %e, "tray menu action failed"),
         }
     }
+}
+
+/// Whether the next poll is pulled forward once this action succeeds, so
+/// the icon and tooltip follow the click rather than lagging it.
+fn refreshes_after(action: &MenuAction) -> bool {
+    matches!(
+        action,
+        MenuAction::PowerProfile(_)
+            | MenuAction::WiredConnect(_)
+            | MenuAction::WiredDisconnect(_)
+            | MenuAction::KeepAwake(_)
+            | MenuAction::KeepScreenOn(_)
+    )
 }
 
 async fn perform_menu_action(
@@ -2918,11 +2960,16 @@ async fn perform_menu_action(
             let backend = keep_awake_backend(&mut state.logind)
                 .await
                 .ok_or_else(|| anyhow::anyhow!("systemd-logind unavailable"))?;
-            if on {
-                backend.take(WhatSet::keep_awake(), KEEP_AWAKE_WHO, KEEP_AWAKE_WHY).await?;
-            } else {
-                backend.release().await?;
-            }
+            // Always plain when turned on: the screen is a choice made
+            // for one occasion and must not come back overnight.
+            keep_awake::set(&*backend, on.then_some(Mode::Machine)).await?;
+            Ok(())
+        }
+        MenuAction::KeepScreenOn(on) => {
+            let backend = keep_awake_backend(&mut state.logind)
+                .await
+                .ok_or_else(|| anyhow::anyhow!("systemd-logind unavailable"))?;
+            keep_awake::keep_screen_on(&*backend, on).await?;
             Ok(())
         }
         MenuAction::NightLightOff => {
@@ -3240,8 +3287,8 @@ mod tests {
             night_light_item(&NightLightState::Known { temperature: 3500, on: false }),
             night_light_item(&NightLightState::Known { temperature: 3500, on: true }),
             night_light_item(&NightLightState::NotRunning),
-            keep_awake_item(Some(false), &[], false),
-            keep_awake_item(Some(true), &[], false),
+            keep_awake_item(Some(None), &[], false),
+            keep_awake_item(Some(Some(Mode::Machine)), &[], false),
             keep_awake_item(None, &[], true),
             power_item(&BatteryReading::Present(battery(40, BatteryState::Discharging)), &balanced()),
             power_item(&BatteryReading::Absent, &balanced()),
@@ -3934,10 +3981,12 @@ mod tests {
         let other = [inhibitor("systemd-inhibit", "working")];
         let items = [
             keep_awake_item(None, &[], true),
-            keep_awake_item(Some(false), &[], false),
-            keep_awake_item(Some(true), &[], false),
-            keep_awake_item(Some(true), &other, false),
-            keep_awake_item(Some(false), &other, false),
+            keep_awake_item(Some(None), &[], false),
+            keep_awake_item(Some(Some(Mode::Machine)), &[], false),
+            keep_awake_item(Some(Some(Mode::Machine)), &other, false),
+            keep_awake_item(Some(Some(Mode::MachineAndScreen)), &[], false),
+            keep_awake_item(Some(Some(Mode::MachineAndScreen)), &other, false),
+            keep_awake_item(Some(None), &other, false),
         ];
         for item in items {
             assert!(
@@ -3962,7 +4011,7 @@ mod tests {
     /// actionable from a tray icon anyway.
     #[test]
     fn keep_awake_stays_visible_whether_or_not_it_is_holding_the_machine_awake() {
-        let off = keep_awake_item(Some(false), &[], false);
+        let off = keep_awake_item(Some(None), &[], false);
         assert_eq!(
             off.status,
             TrayStatus::Active,
@@ -3970,7 +4019,7 @@ mod tests {
         );
         assert_eq!(on_icon(&off), "changes-allow-symbolic");
 
-        let on = keep_awake_item(Some(true), &[], false);
+        let on = keep_awake_item(Some(Some(Mode::Machine)), &[], false);
         assert_eq!(on.status, TrayStatus::Active);
         assert_eq!(on_icon(&on), "changes-prevent-symbolic");
     }
@@ -3989,7 +4038,7 @@ mod tests {
         let all = hyprforge_power::backend::mock::fixtures::list_inhibitors_2026_12_01();
         let others = other_inhibitors(all);
         assert!(others.is_empty());
-        for held in [true, false] {
+        for held in [Some(Mode::Machine), Some(Mode::MachineAndScreen), None] {
             let menu = keep_awake_menu(Some(held), &others, false);
             let rows = menu.flatten();
             assert!(rows.iter().all(|i| !i.label.contains("Also keeping")), "no heading over nothing");
@@ -4004,21 +4053,21 @@ mod tests {
         let others = other_inhibitors(all);
         assert_eq!(others.len(), 1);
 
-        let menu = keep_awake_menu(Some(false), &others, false);
+        let menu = keep_awake_menu(Some(None), &others, false);
         let rows = menu.flatten();
         assert!(rows.iter().any(|i| i.label == "Keeping this machine awake:"), "no \"Also\" with our switch off");
         assert_eq!(rows.iter().filter(|i| i.label.contains("mpv")).count(), 1);
-        let menu_on = keep_awake_menu(Some(true), &others, false);
+        let menu_on = keep_awake_menu(Some(Some(Mode::Machine)), &others, false);
         assert!(
             menu_on.flatten().iter().any(|i| i.label == "Also keeping this machine awake:"),
             "\"Also\" with our switch on"
         );
 
         // Switch off: the count is in the title, and the body is empty.
-        let off = keep_awake_item(Some(false), &others, false);
+        let off = keep_awake_item(Some(None), &others, false);
         assert_eq!(off.tooltip_title, "Kept awake by 1 other program");
         assert!(off.tooltip_body.is_empty());
-        let on = keep_awake_item(Some(true), &others, false);
+        let on = keep_awake_item(Some(Some(Mode::Machine)), &others, false);
         assert_eq!(on.tooltip_body, "Also kept awake by 1 other program");
     }
 
@@ -4027,17 +4076,22 @@ mod tests {
         let others = |n: usize| -> Vec<InhibitorInfo> {
             (0..n).map(|i| inhibitor(&format!("app{i}"), "playing")).collect()
         };
-        let tip = |on: bool, n: usize| {
+        let tip = |on: Option<Mode>, n: usize| {
             let item = keep_awake_item(Some(on), &others(n), false);
             (item.tooltip_title, item.tooltip_body)
         };
         let t = |a: &str, b: &str| (a.to_string(), b.to_string());
-        assert_eq!(tip(true, 0), t("Keeping this machine awake", ""));
-        assert_eq!(tip(true, 1), t("Keeping this machine awake", "Also kept awake by 1 other program"));
-        assert_eq!(tip(true, 2), t("Keeping this machine awake", "Also kept awake by 2 other programs"));
-        assert_eq!(tip(false, 0), t("Not keeping this machine awake", ""));
-        assert_eq!(tip(false, 1), t("Kept awake by 1 other program", ""));
-        assert_eq!(tip(false, 2), t("Kept awake by 2 other programs", ""));
+        let plain = Some(Mode::Machine);
+        let screen = Some(Mode::MachineAndScreen);
+        assert_eq!(tip(plain, 0), t("Keeping this machine awake", ""));
+        assert_eq!(tip(plain, 1), t("Keeping this machine awake", "Also kept awake by 1 other program"));
+        assert_eq!(tip(plain, 2), t("Keeping this machine awake", "Also kept awake by 2 other programs"));
+        assert_eq!(tip(screen, 0), t("Keeping this machine awake and the screen on", ""));
+        assert_eq!(tip(screen, 1), t("Keeping this machine awake and the screen on", "Also kept awake by 1 other program"));
+        assert_eq!(tip(screen, 2), t("Keeping this machine awake and the screen on", "Also kept awake by 2 other programs"));
+        assert_eq!(tip(None, 0), t("Not keeping this machine awake", ""));
+        assert_eq!(tip(None, 1), t("Kept awake by 1 other program", ""));
+        assert_eq!(tip(None, 2), t("Kept awake by 2 other programs", ""));
     }
 
     #[test]
@@ -4080,7 +4134,7 @@ mod tests {
     fn another_processs_inhibitor_appears_in_the_keep_awake_menu_and_ours_does_not_appear_twice() {
         let all = vec![inhibitor(KEEP_AWAKE_WHO, KEEP_AWAKE_WHY), inhibitor("mpv", "playing a video")];
         let others = other_inhibitors(all);
-        let menu = keep_awake_menu(Some(true), &others, false);
+        let menu = keep_awake_menu(Some(Some(Mode::Machine)), &others, false);
         let rows = menu.flatten();
 
         let mpv_rows: Vec<_> = rows.iter().filter(|i| i.label.contains("mpv")).collect();
@@ -4093,12 +4147,12 @@ mod tests {
 
     #[test]
     fn the_keep_awake_menus_checkmark_reflects_whether_we_are_holding_it() {
-        let held = keep_awake_menu(Some(true), &[], false);
+        let held = keep_awake_menu(Some(Some(Mode::Machine)), &[], false);
         let row = held.flatten().into_iter().find(|i| i.kind == ItemKind::Checkmark).unwrap();
         assert_eq!(row.toggle, Some(true));
         assert_eq!(row.action.as_deref(), Some("keepawake:off"));
 
-        let not_held = keep_awake_menu(Some(false), &[], false);
+        let not_held = keep_awake_menu(Some(None), &[], false);
         let row = not_held.flatten().into_iter().find(|i| i.kind == ItemKind::Checkmark).unwrap();
         assert_eq!(row.toggle, Some(false));
         assert_eq!(row.action.as_deref(), Some("keepawake:on"));
@@ -4235,8 +4289,9 @@ mod tests {
         let other = [inhibitor("mpv", "playing a video")];
         let keep_awake_menus = [
             keep_awake_menu(None, &[], true),
-            keep_awake_menu(Some(false), &[], false),
-            keep_awake_menu(Some(true), &other, false),
+            keep_awake_menu(Some(None), &[], false),
+            keep_awake_menu(Some(Some(Mode::Machine)), &other, false),
+            keep_awake_menu(Some(Some(Mode::MachineAndScreen)), &other, false),
         ];
         let night_light_menus = [
             night_light_menu(&NightLightState::NotRunning),
@@ -4264,6 +4319,8 @@ mod tests {
     fn keep_awake_and_night_light_actions_round_trip_to_distinct_operations() {
         assert_eq!(parse_menu_action("keepawake:on"), Some(MenuAction::KeepAwake(true)));
         assert_eq!(parse_menu_action("keepawake:off"), Some(MenuAction::KeepAwake(false)));
+        assert_eq!(parse_menu_action("keepawake:screen:on"), Some(MenuAction::KeepScreenOn(true)));
+        assert_eq!(parse_menu_action("keepawake:screen:off"), Some(MenuAction::KeepScreenOn(false)));
         assert_eq!(parse_menu_action("nightlight:off"), Some(MenuAction::NightLightOff));
         assert_eq!(parse_menu_action("nightlight:set:2700"), Some(MenuAction::NightLightSet(2700)));
         assert_eq!(parse_menu_action("nightlight:set:not-a-number"), None);
@@ -4310,7 +4367,7 @@ mod tests {
         let bt = bluetooth_menu(Some(&bt_status(AdapterState::On)), false, &[]);
         assert_eq!(bt.items.last().unwrap().label, "Bluetooth settings…");
 
-        let ka = keep_awake_menu(Some(false), &[], false);
+        let ka = keep_awake_menu(Some(None), &[], false);
         assert_eq!(ka.items.last().unwrap().label, "Keep awake settings…");
 
         let nl = night_light_menu(&NightLightState::Known { temperature: 4500, on: true });
@@ -4332,7 +4389,7 @@ mod tests {
     /// where they send someone.
     #[test]
     fn the_new_settings_rows_open_the_same_screens_a_left_click_on_that_icon_does() {
-        let ka = keep_awake_menu(Some(false), &[], false);
+        let ka = keep_awake_menu(Some(None), &[], false);
         let ka_row = ka.items.last().unwrap();
         assert_eq!(
             parse_menu_action(ka_row.action.as_deref().unwrap()),
@@ -4365,7 +4422,7 @@ mod tests {
     /// machine awake", to match "Wi-Fi", "Bluetooth" and "Night light".
     #[test]
     fn the_keep_awake_toggles_label_is_a_noun_like_the_other_three() {
-        let menu = keep_awake_menu(Some(true), &[], false);
+        let menu = keep_awake_menu(Some(Some(Mode::Machine)), &[], false);
         let toggle = menu.flatten().into_iter().find(|i| i.kind == ItemKind::Checkmark).unwrap();
         assert_eq!(toggle.label, "Keep awake");
     }
@@ -4377,14 +4434,56 @@ mod tests {
     /// other process is holding an inhibitor.
     #[test]
     fn the_keep_awake_toggles_id_does_not_move_when_other_inhibitors_appear() {
-        let alone = keep_awake_menu(Some(true), &[], false);
+        let alone = keep_awake_menu(Some(Some(Mode::Machine)), &[], false);
         let others = [inhibitor("mpv", "playing a video")];
-        let with_others = keep_awake_menu(Some(true), &others, false);
+        let with_others = keep_awake_menu(Some(Some(Mode::Machine)), &others, false);
 
         let alone_toggle = alone.flatten().into_iter().find(|i| i.kind == ItemKind::Checkmark).unwrap();
         let with_others_toggle =
             with_others.flatten().into_iter().find(|i| i.kind == ItemKind::Checkmark).unwrap();
         assert_eq!(alone_toggle.id, with_others_toggle.id);
+    }
+
+    #[test]
+    fn the_keep_awake_icon_follows_a_click_on_either_of_its_rows() {
+        assert!(refreshes_after(&MenuAction::KeepAwake(true)));
+        assert!(refreshes_after(&MenuAction::KeepAwake(false)));
+        assert!(refreshes_after(&MenuAction::KeepScreenOn(true)));
+        assert!(refreshes_after(&MenuAction::KeepScreenOn(false)));
+        assert!(!refreshes_after(&MenuAction::NightLightOff), "the rest are unchanged");
+        assert!(refreshes_after(&MenuAction::PowerProfile(PowerProfile::Balanced)));
+    }
+
+    fn screen_row(menu: &Menu) -> Option<MenuItem> {
+        menu.flatten().into_iter().find(|i| i.label == "Keep the screen on too").cloned()
+    }
+
+    #[test]
+    fn the_screen_row_is_offered_only_while_keep_awake_is_on() {
+        assert!(screen_row(&keep_awake_menu(Some(None), &[], false)).is_none());
+        assert!(screen_row(&keep_awake_menu(None, &[], true)).is_none());
+
+        let plain = screen_row(&keep_awake_menu(Some(Some(Mode::Machine)), &[], false)).unwrap();
+        assert_eq!(plain.toggle, Some(false));
+        assert_eq!(plain.action.as_deref(), Some("keepawake:screen:on"));
+
+        let screen = screen_row(&keep_awake_menu(Some(Some(Mode::MachineAndScreen)), &[], false)).unwrap();
+        assert_eq!(screen.toggle, Some(true));
+        assert_eq!(screen.action.as_deref(), Some("keepawake:screen:off"));
+    }
+
+    #[test]
+    fn the_keep_awake_toggles_id_does_not_move_when_the_screen_row_appears() {
+        let id = |held| {
+            keep_awake_menu(Some(held), &[], false)
+                .flatten()
+                .into_iter()
+                .find(|i| i.label == "Keep awake")
+                .unwrap()
+                .id
+        };
+        assert_eq!(id(None), id(Some(Mode::Machine)));
+        assert_eq!(id(None), id(Some(Mode::MachineAndScreen)));
     }
 
     // --- power: battery and profile ------------------------------------

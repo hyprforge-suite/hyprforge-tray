@@ -45,8 +45,8 @@
 //!
 //! All of them land somewhere real. `--screen network` and
 //! `--screen bluetooth` open those screens directly; `--screen power`
-//! opens the Power screen — for the power icon, and for keep-awake,
-//! which lives there now too (it moved off the
+//! opens the Power screen — for the power icon; `--screen keep-awake`
+//! opens Sleep and hibernate, where keep-awake lives now (it moved off the
 //! Desktop screen's `Idle` tab); `--screen night-light` opens Settings'
 //! Night light page (`hyprforge-settings`'s `screen_from_cli`) — which is
 //! also what `TrayItem::activate_screen`
@@ -2722,9 +2722,10 @@ fn parse_menu_action(action: &str) -> Option<MenuAction> {
         "keepawake:screen:on" => Some(MenuAction::KeepScreenOn(true)),
         "keepawake:screen:off" => Some(MenuAction::KeepScreenOn(false)),
         // Keep-awake moved off the Desktop screen's `Idle` tab and onto
-        // its own Power screen — see this module's doc comment — so this
-        // opens `--screen power`, not the `idle` stand-in it used to.
-        "keepawake:settings" => Some(MenuAction::OpenSettings("power")),
+        // its own "Sleep and hibernate" page — see this module's doc
+        // comment — so this opens `--screen keep-awake`, not the `idle`
+        // stand-in it used to.
+        "keepawake:settings" => Some(MenuAction::OpenSettings("keep-awake")),
         "nightlight:off" => Some(MenuAction::NightLightOff),
         "nightlight:settings" => Some(MenuAction::OpenSettings("night-light")),
         "power:settings" => Some(MenuAction::OpenSettings("power")),
@@ -4382,7 +4383,7 @@ mod tests {
 
     /// The settings rows for keep awake and night light are new: neither
     /// menu offered one before this task, because neither destination
-    /// existed. Both do now (`--screen power`, `--screen night-light`),
+    /// existed. Both do now (`--screen keep-awake`, `--screen night-light`),
     /// which is also what a left click on either icon already opens —
     /// see `TrayItem::activate_screen`. This pins the two rows to those
     /// same names, so the menu and the icon can never disagree about
@@ -4393,7 +4394,7 @@ mod tests {
         let ka_row = ka.items.last().unwrap();
         assert_eq!(
             parse_menu_action(ka_row.action.as_deref().unwrap()),
-            Some(MenuAction::OpenSettings("power"))
+            Some(MenuAction::OpenSettings("keep-awake"))
         );
 
         let nl = night_light_menu(&NightLightState::Known { temperature: 4500, on: true });

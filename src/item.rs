@@ -98,12 +98,12 @@ impl TrayItem {
             // tab of the Desktop screen, and naming the screen rather than
             // the tab once landed a click on Wallpaper instead.
             "hyprforge-night-light" => Some("night-light"),
-            // Keep awake has its own Power screen now (see
+            // Keep awake has its own "Sleep and hibernate" page now (see
             // `hyprforge-trayd`'s module doc) — this used to point at
             // `"idle"`, the Desktop screen's tab it lived on before the
             // move, and would have silently kept sending clicks there
             // forever if nothing had updated it alongside the move.
-            "hyprforge-keep-awake" => Some("power"),
+            "hyprforge-keep-awake" => Some("keep-awake"),
             // The battery and profile icon opens the same Power screen,
             // which shows both.
             "hyprforge-power" => Some("power"),
@@ -153,7 +153,7 @@ mod tests {
     ///
     /// Night light names its own page — when it was a tab of the Desktop
     /// screen, naming the screen instead once landed it on Wallpaper.
-    /// Keep awake names the Power screen it now lives on, having moved
+    /// Keep awake names its own Sleep and hibernate page, having moved
     /// off that same Desktop screen's `Idle` tab.
     #[test]
     fn every_icon_opens_the_page_its_own_setting_is_on() {
@@ -170,7 +170,7 @@ mod tests {
             item("hyprforge-night-light").activate_screen(),
             Some("night-light")
         );
-        assert_eq!(item("hyprforge-keep-awake").activate_screen(), Some("power"));
+        assert_eq!(item("hyprforge-keep-awake").activate_screen(), Some("keep-awake"));
         assert_eq!(item("hyprforge-power").activate_screen(), Some("power"));
         assert_eq!(item("hyprforge-displays").activate_screen(), Some("displays"));
         // An id nothing claims still resolves to nothing, rather than to

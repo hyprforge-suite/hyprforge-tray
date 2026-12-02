@@ -112,3 +112,4 @@ tokio = { version = "1.53", features = ["rt-multi-thread", "macros", "sync", "ti
 tempfile = "3"
 hyprforge-network = { version = "0.1", features = ["mock"] }
 hyprforge-bluetooth = { version = "0.1", features = ["mock"] }
+hyprforge-power = { version = "0.1", features = ["mock"] }

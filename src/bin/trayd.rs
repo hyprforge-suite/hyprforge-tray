@@ -593,6 +593,10 @@ async fn sample_bluetooth(state: &mut Reconnecting<BlueZBackend>) -> (TrayItem, 
     }
 }
 
+/// Whether the last read of logind's inhibitor list failed, so a broken
+/// logind is logged once and not on every tick.
+static LIST_INHIBITORS_FAILING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 /// One tick's worth of the keep-awake icon and its menu.
 ///
 /// `list_inhibitors` is asked every tick regardless of whether *we* are
@@ -610,7 +614,21 @@ async fn sample_keep_awake(state: &mut Reconnecting<DetachedBackend>) -> (TrayIt
             // icon — same reasoning as a failed saved-network read in
             // `sample_network` — so it degrades to "no other holders
             // known this tick" rather than "keep awake unavailable".
-            let others = backend.list_inhibitors().await.unwrap_or_default();
+            //
+            // But "could not read the list" is not "nobody else": the
+            // failure is logged, once per run of failures.
+            let others = match backend.list_inhibitors().await {
+                Ok(list) => {
+                    LIST_INHIBITORS_FAILING.store(false, std::sync::atomic::Ordering::Relaxed);
+                    list
+                }
+                Err(e) => {
+                    if !LIST_INHIBITORS_FAILING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                        tracing::warn!(error = %e, "logind inhibitor list could not be read");
+                    }
+                    Vec::new()
+                }
+            };
             let others = other_inhibitors(others);
             (
                 keep_awake_item(Some(held.is_some()), &others, false),
@@ -1933,13 +1951,20 @@ const NIGHT_LIGHT_ITEM_ID: &str = "hyprforge-night-light";
 /// reasoning as [`MAX_NETWORKS_SHOWN`].
 const MAX_OTHER_INHIBITORS_SHOWN: usize = 5;
 
-/// Everyone else's inhibitor — [`InhibitBackend::list_inhibitors`]
-/// reports every one logind holds, ours included, and this is what keeps
-/// our own toggle from appearing a second time in the list of *other*
-/// holders right next to the checkmark that already represents it.
+/// Everyone else's inhibitor that really keeps the machine awake —
+/// [`InhibitBackend::list_inhibitors`] reports every one logind holds,
+/// ours included, and this is what keeps our own toggle from appearing a
+/// second time in the list of *other* holders right next to the checkmark
+/// that already represents it.
+///
+/// A `delay` lock is never listed, whatever it covers: it postpones sleep
+/// for a few seconds of cleanup and keeps nothing awake (see
+/// [`InhibitorInfo::keeps_awake`]). Listing NetworkManager and UPower
+/// under a heading about staying awake was the bug.
 fn other_inhibitors(all: Vec<InhibitorInfo>) -> Vec<InhibitorInfo> {
     all.into_iter()
         .filter(|i| i.who != KEEP_AWAKE_WHO && i.who != hyprforge_power::keep_awake::HOLDER_WHO)
+        .filter(|i| i.keeps_awake())
         .collect()
 }
 
@@ -1967,7 +1992,7 @@ fn keep_awake_item(held: Option<bool>, others: &[InhibitorInfo], unavailable: bo
         };
     };
 
-    let plural = if others.len() == 1 { "" } else { "es" };
+    let plural = if others.len() == 1 { "" } else { "s" };
     if held {
         TrayItem {
             id,
@@ -1979,7 +2004,7 @@ fn keep_awake_item(held: Option<bool>, others: &[InhibitorInfo], unavailable: bo
             tooltip_body: if others.is_empty() {
                 String::new()
             } else {
-                format!("Also held by {} other process{plural}", others.len())
+                format!("Also kept awake by {} other program{plural}", others.len())
             },
         }
     } else {
@@ -2007,12 +2032,20 @@ fn keep_awake_item(held: Option<bool>, others: &[InhibitorInfo], unavailable: bo
             status: TrayStatus::Active,
             title,
             icon_name: "changes-allow-symbolic".to_string(),
-            tooltip_title: "Not keeping this machine awake".to_string(),
-            tooltip_body: if others.is_empty() {
-                "Nothing is preventing sleep".to_string()
+            // Our switch is off, but if something else really holds the
+            // machine awake the title must not say otherwise.
+            tooltip_title: if others.is_empty() {
+                "Not keeping this machine awake".to_string()
             } else {
-                format!("{} other process{plural} preventing sleep", others.len())
+                // The count goes in the title once; the body stays empty
+                // so the tooltip never says the same thing twice.
+                format!("Kept awake by {} other program{plural}", others.len())
             },
+            // Nothing to say when `others` is empty, and not "Nothing is
+            // preventing sleep": a browser's video holds a Wayland or
+            // ScreenSaver inhibitor that logind never sees, so that was a
+            // claim this daemon cannot make.
+            tooltip_body: String::new(),
         }
     }
 }
@@ -2041,7 +2074,10 @@ fn keep_awake_menu(held: Option<bool>, others: &[InhibitorInfo], unavailable: bo
 
     let mut content = Vec::new();
     if !others.is_empty() {
-        content.push(MenuItem::disabled("Also preventing sleep:"));
+        // "Also" only while our own switch is on; with it off these are
+        // the only ones.
+        let heading = if held { "Also keeping this machine awake:" } else { "Keeping this machine awake:" };
+        content.push(MenuItem::disabled(heading));
         for other in others.iter().take(MAX_OTHER_INHIBITORS_SHOWN) {
             content.push(MenuItem::disabled(format!("{} — {}", other.who, other.why)));
         }
@@ -3943,6 +3979,65 @@ mod tests {
     /// the icon is worth having when it is always visible.
     fn on_icon(item: &TrayItem) -> &str {
         &item.icon_name
+    }
+
+    /// The six rows `ListInhibitors` returned on this machine: every one
+    /// a `delay` lock. None keeps anything awake, so the menu has no
+    /// "Also keeping" heading and the tooltip has no body.
+    #[test]
+    fn a_program_only_delaying_sleep_is_not_listed_as_keeping_the_machine_awake() {
+        let all = hyprforge_power::backend::mock::fixtures::list_inhibitors_2026_12_01();
+        let others = other_inhibitors(all);
+        assert!(others.is_empty());
+        for held in [true, false] {
+            let menu = keep_awake_menu(Some(held), &others, false);
+            let rows = menu.flatten();
+            assert!(rows.iter().all(|i| !i.label.contains("Also keeping")), "no heading over nothing");
+            assert!(keep_awake_item(Some(held), &others, false).tooltip_body.is_empty());
+        }
+    }
+
+    #[test]
+    fn a_block_idle_inhibitor_is_listed_once_under_its_own_name() {
+        let mut all = hyprforge_power::backend::mock::fixtures::list_inhibitors_2026_12_01();
+        all.push(inhibitor("mpv", "playing a video"));
+        let others = other_inhibitors(all);
+        assert_eq!(others.len(), 1);
+
+        let menu = keep_awake_menu(Some(false), &others, false);
+        let rows = menu.flatten();
+        assert!(rows.iter().any(|i| i.label == "Keeping this machine awake:"), "no \"Also\" with our switch off");
+        assert_eq!(rows.iter().filter(|i| i.label.contains("mpv")).count(), 1);
+        let menu_on = keep_awake_menu(Some(true), &others, false);
+        assert!(
+            menu_on.flatten().iter().any(|i| i.label == "Also keeping this machine awake:"),
+            "\"Also\" with our switch on"
+        );
+
+        // Switch off: the count is in the title, and the body is empty.
+        let off = keep_awake_item(Some(false), &others, false);
+        assert_eq!(off.tooltip_title, "Kept awake by 1 other program");
+        assert!(off.tooltip_body.is_empty());
+        let on = keep_awake_item(Some(true), &others, false);
+        assert_eq!(on.tooltip_body, "Also kept awake by 1 other program");
+    }
+
+    #[test]
+    fn the_tooltip_says_each_thing_once_for_every_switch_and_number_of_other_programs() {
+        let others = |n: usize| -> Vec<InhibitorInfo> {
+            (0..n).map(|i| inhibitor(&format!("app{i}"), "playing")).collect()
+        };
+        let tip = |on: bool, n: usize| {
+            let item = keep_awake_item(Some(on), &others(n), false);
+            (item.tooltip_title, item.tooltip_body)
+        };
+        let t = |a: &str, b: &str| (a.to_string(), b.to_string());
+        assert_eq!(tip(true, 0), t("Keeping this machine awake", ""));
+        assert_eq!(tip(true, 1), t("Keeping this machine awake", "Also kept awake by 1 other program"));
+        assert_eq!(tip(true, 2), t("Keeping this machine awake", "Also kept awake by 2 other programs"));
+        assert_eq!(tip(false, 0), t("Not keeping this machine awake", ""));
+        assert_eq!(tip(false, 1), t("Kept awake by 1 other program", ""));
+        assert_eq!(tip(false, 2), t("Kept awake by 2 other programs", ""));
     }
 
     #[test]
